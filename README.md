@@ -83,6 +83,15 @@ service, authorizes the tunnel key on your server and opens the app:
 curl -fsSL https://raw.githubusercontent.com/estevecastells/macdetour/main/scripts/get.sh | bash -s -- <your-ssh-alias>
 ```
 
+### Homebrew
+
+Installs `MacDetour.app` (the `detourd` daemon and SSH key setup still need the one-line installer above):
+
+```sh
+brew tap estevecastells/tap
+brew install --cask --no-quarantine estevecastells/tap/macdetour
+```
+
 **From source.**
 
 ```bash
