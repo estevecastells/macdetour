@@ -233,6 +233,14 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    fn never_routes(&self) -> Vec<Cidr> {
+        let mut never = self.cfg.never_routes.clone();
+        if let Some(ip) = self.cfg.ssh_host_ip() {
+            never.push(Cidr::host(ip));
+        }
+        never
+    }
+
     pub async fn enable(&mut self) -> Result<(), String> {
         if self.active.is_some() {
             return Ok(());
@@ -254,8 +262,17 @@ impl<P: Platform> Engine<P> {
         };
         self.network = self.platform.network();
         self.last_error = None;
-        let extra = self.cfg.extra_routes.clone();
-        self.install(&mut active, &extra);
+        let never = self.never_routes();
+        let p = plan(&PlanInput {
+            extra: &self.cfg.extra_routes,
+            never: &never,
+            max_routes: self.cfg.max_routes,
+            ..Default::default()
+        });
+        if p.over_limit > 0 {
+            log::warn!("{} extra routes skipped: max_routes reached", p.over_limit);
+        }
+        self.install(&mut active, &p.add);
         self.active = Some(active);
         self.persist(true);
         self.publish();
@@ -338,10 +355,7 @@ impl<P: Platform> Engine<P> {
         active.refreshing = false;
         match result.candidates {
             Ok((candidates, listed)) => {
-                let mut never = self.cfg.never_routes.clone();
-                if let Some(ip) = self.cfg.ssh_host_ip() {
-                    never.push(Cidr::host(ip));
-                }
+                let never = self.never_routes();
                 let p = plan(&PlanInput {
                     current: active.routes.clone(),
                     candidates,

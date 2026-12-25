@@ -108,12 +108,16 @@ impl Config {
         if self.max_routes == 0 || self.max_routes > 65_536 {
             return Err("max_routes must be between 1 and 65536".into());
         }
+        let ssh_host_ip = self.ssh_host_ip();
         for route in &self.extra_routes {
             if route.prefix() < if route.is_ipv4() { 8 } else { 16 } {
                 return Err(format!("extra route {route} is too broad"));
             }
-            if crate::net::is_never_detoured(route.addr()) {
-                return Err(format!("extra route {route} is a local or reserved range"));
+            if crate::net::overlaps_never_detoured(route) {
+                return Err(format!("extra route {route} overlaps a local or reserved range"));
+            }
+            if ssh_host_ip.is_some_and(|ip| route.contains(ip)) {
+                return Err(format!("extra route {route} includes the tunnel server"));
             }
         }
         Ok(())
@@ -177,6 +181,13 @@ mod tests {
             Box::new(|c| c.max_routes = 0),
             Box::new(|c| c.extra_routes = vec!["0.0.0.0/0".parse().unwrap()]),
             Box::new(|c| c.extra_routes = vec!["192.168.0.0/16".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["192.0.0.0/8".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["172.0.0.0/8".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["100.0.0.0/8".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["169.0.0.0/8".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["198.0.0.0/8".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["2001::/16".parse().unwrap()]),
+            Box::new(|c| c.extra_routes = vec!["93.184.216.0/24".parse().unwrap()]),
         ];
         for (i, mutate) in cases.iter().enumerate() {
             let mut cfg = valid();
