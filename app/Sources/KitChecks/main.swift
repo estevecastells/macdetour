@@ -91,5 +91,33 @@ check(try {
     return hex == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" && mismatch && missing
 }(), "checks downloaded files against their checksums")
 
+// AdminScript (AppleScript + shell quoting)
+let trickyPaths = [
+    "/Applications/MacDetour.app/Contents/Resources",
+    "/Users/O'Brien/Applications/MacDetour.app/Contents/Resources",
+    #"/tmp/a\" & (do shell script "id") --/MacDetour.app/Contents/Resources"#,
+    #"/tmp/a\" & (return 42) --/MacDetour.app/Contents/Resources"#,
+    "/tmp/back\\slash/and\"quote/with$(id)`uname`/line\nbreak\rcarriage\ttab",
+]
+
+check(trickyPaths.allSatisfy { dir in
+    let cmd = AdminScript.upgradeCommand(scriptPath: dir + "/install.sh", binDir: dir)
+    let src = AdminScript.doShellScript(cmd, administratorPrivileges: true)
+    var err: NSDictionary?
+    guard let script = NSAppleScript(source: src) else { return false }
+    return script.compileAndReturnError(&err) && err == nil
+}, "privileged upgrade AppleScript compiles for paths with quotes, backslashes and control chars")
+
+check(trickyPaths.allSatisfy { path in
+    let cmd = "printf %s \(AdminScript.shellQuote(path)) | /usr/bin/base64"
+    let src = AdminScript.doShellScript(cmd, administratorPrivileges: false)
+    var err: NSDictionary?
+    guard let result = NSAppleScript(source: src)?.executeAndReturnError(&err), err == nil,
+        let b64 = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let decoded = Data(base64Encoded: b64)
+    else { return false }
+    return String(decoding: decoded, as: UTF8.self) == path
+}, "AppleScript + shell quoting preserves tricky paths byte-for-byte without injection")
+
 print("\(passed) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
