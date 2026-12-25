@@ -5,7 +5,7 @@
 //! change. Each event carries the interface index it concerns, so the engine
 //! can ignore the flood of events caused by its own detour routes.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
@@ -38,21 +38,70 @@ pub fn relevant_index(msg: &[u8]) -> Option<u16> {
     }
 }
 
-/// Open the routing socket and forward the interface index of every relevant
-/// message. Returns `None` when the socket cannot be opened (the engine then
-/// falls back to polling).
-pub fn spawn() -> Option<mpsc::Receiver<u16>> {
+fn open_route_socket() -> std::io::Result<OwnedFd> {
     let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
     if fd < 0 {
-        log::warn!("routing socket unavailable ({}); polling for network changes", std::io::Error::last_os_error());
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: fd is a freshly created socket we own.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    unsafe {
-        let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    // Never leak the root-owned PF_ROUTE raw socket across exec into children
+    // (ssh, curl, route, ifconfig).
+    let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    let fl_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if fl_flags < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(owned)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainStatus {
+    /// Drained until `WouldBlock`; clear readiness and wait for the next event.
+    WouldBlock,
+    /// Socket hit EOF, fatal error, or receiver closed; exit the watcher task.
+    Stop,
+}
+
+fn drain_readable<F>(mut read_once: F, buf: &mut [u8], tx: &mpsc::Sender<u16>) -> DrainStatus
+where
+    F: FnMut(&mut [u8]) -> std::io::Result<usize>,
+{
+    loop {
+        match read_once(buf) {
+            Ok(0) => return DrainStatus::Stop,
+            Ok(n) => {
+                if let Some(index) = relevant_index(&buf[..n]) {
+                    // A full queue already guarantees a pending check: drop extras.
+                    if tx.try_send(index).is_err() && tx.is_closed() {
+                        return DrainStatus::Stop;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return DrainStatus::WouldBlock,
+            Err(e) => {
+                log::warn!("routing socket read failed: {e}");
+                return DrainStatus::Stop;
+            }
+        }
+    }
+}
+
+fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn spawn_fd(owned: OwnedFd) -> Option<mpsc::Receiver<u16>> {
     // SAFETY: OwnedFd keeps the same descriptor open until AsyncFd drops it;
     // we never replace or close the descriptor while it is registered.
     let async_fd = unsafe { AsyncFd::register(owned) }.ok()?;
@@ -60,31 +109,43 @@ pub fn spawn() -> Option<mpsc::Receiver<u16>> {
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         loop {
-            let Ok(mut guard) = async_fd.readable().await else { return };
-            loop {
-                let n = unsafe { libc::read(async_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                if n < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-                        guard.clear_ready();
-                        break;
-                    }
-                    return;
+            let mut guard = tokio::select! {
+                _ = tx.closed() => return,
+                res = async_fd.readable() => match res {
+                    Ok(guard) => guard,
+                    Err(_) => return,
                 }
-                if let Some(index) = relevant_index(&buf[..n as usize]) {
-                    // A full queue already guarantees a pending check: drop extras.
-                    if tx.try_send(index).is_err() && tx.is_closed() {
-                        return;
-                    }
-                }
+            };
+            match drain_readable(|b| read_fd(async_fd.as_raw_fd(), b), &mut buf, &tx) {
+                DrainStatus::WouldBlock => guard.clear_ready(),
+                DrainStatus::Stop => return,
             }
         }
     });
     Some(rx)
 }
 
+/// Open the routing socket and forward the interface index of every relevant
+/// message. Returns `None` when the socket cannot be opened (the engine then
+/// falls back to polling).
+pub fn spawn() -> Option<mpsc::Receiver<u16>> {
+    let owned = match open_route_socket() {
+        Ok(fd) => fd,
+        Err(e) => {
+            log::warn!("routing socket unavailable ({e}); polling for network changes");
+            return None;
+        }
+    };
+    spawn_fd(owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     fn rt_message(kind: i32, index: u16) -> Vec<u8> {
         let mut hdr: libc::rt_msghdr = unsafe { std::mem::zeroed() };
@@ -128,6 +189,72 @@ mod tests {
         let mut wrong_version = rt_message(libc::RTM_ADD, 7);
         wrong_version[2] = 99;
         assert_eq!(relevant_index(&wrong_version), None);
+    }
+
+    #[test]
+    fn open_route_socket_sets_cloexec_and_nonblock() {
+        let fd = open_route_socket().expect("routing socket");
+        let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        let fl_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "PF_ROUTE fd must set FD_CLOEXEC");
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "PF_ROUTE fd must set O_NONBLOCK");
+    }
+
+    #[test]
+    fn drain_retries_on_eintr_and_stops_on_eof() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut buf = [0u8; 256];
+        let mut responses: VecDeque<std::io::Result<Vec<u8>>> = VecDeque::from([
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(rt_message(libc::RTM_ADD, 9)),
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(ifa_message(libc::RTM_IFINFO, 12)),
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        ]);
+
+        let status = drain_readable(
+            |dst| match responses.pop_front().unwrap() {
+                Ok(bytes) => {
+                    dst[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Err(e) => Err(e),
+            },
+            &mut buf,
+            &tx,
+        );
+        assert_eq!(status, DrainStatus::WouldBlock);
+        assert_eq!(rx.try_recv().ok(), Some(9));
+        assert_eq!(rx.try_recv().ok(), Some(12));
+        assert!(rx.try_recv().is_err());
+
+        // n == 0 (EOF) must terminate the watcher rather than busy-spinning.
+        let mut calls = 0;
+        let eof = drain_readable(
+            |_| {
+                calls += 1;
+                Ok(0)
+            },
+            &mut buf,
+            &tx,
+        );
+        assert_eq!(eof, DrainStatus::Stop);
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_exits_cleanly_on_eof_without_spinning() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut rx = spawn_fd(OwnedFd::from(reader)).expect("register reader");
+
+        writer.write_all(&rt_message(libc::RTM_ADD, 7)).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap();
+        assert_eq!(got, Some(7));
+
+        drop(writer);
+        let closed = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap();
+        assert_eq!(closed, None, "EOF must close the watcher task instead of spinning");
     }
 
     #[tokio::test]
