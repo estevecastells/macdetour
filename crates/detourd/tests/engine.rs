@@ -392,3 +392,27 @@ async fn routing_events_drive_network_checks_instead_of_polling() {
     drop(handle);
     task.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn enable_filters_extra_routes_against_server_never_reserved_and_limit() {
+    let fake = Fake::new();
+    fake.w().list = Ok(String::new());
+    let mut cfg = config();
+    cfg.never_routes = vec!["104.21.0.0/16".parse().unwrap()];
+    cfg.extra_routes = vec![
+        "93.184.216.0/24".parse().unwrap(), // overlaps ssh_host 93.184.216.34
+        "104.21.5.5".parse().unwrap(),      // covered by never_routes
+        "192.0.0.0/8".parse().unwrap(),     // overlaps 192.168.0.0/16
+        "188.114.96.0/20".parse().unwrap(), // valid #1
+        "104.18.0.0/20".parse().unwrap(),   // valid #2 (exceeds max_routes = 1)
+    ];
+    cfg.max_routes = 1;
+    let (engine, handle, rx) = Engine::new(cfg, fake.clone(), None).handle_pair();
+    let task = tokio::spawn(engine.run(rx, std::future::pending()));
+
+    handle.set_enabled(true).await.unwrap();
+    assert_eq!(fake.routes(), vec!["188.114.96.0/20"]);
+
+    drop(handle);
+    task.await.unwrap();
+}

@@ -35,6 +35,26 @@ impl Cidr {
         Cidr { addr, prefix: Self::max_prefix(&addr) }
     }
 
+    const fn v4(octets: [u8; 4], prefix: u8) -> Self {
+        Cidr { addr: IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3])), prefix }
+    }
+
+    const fn v6(segments: [u16; 8], prefix: u8) -> Self {
+        Cidr {
+            addr: IpAddr::V6(Ipv6Addr::new(
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                segments[4],
+                segments[5],
+                segments[6],
+                segments[7],
+            )),
+            prefix,
+        }
+    }
+
     fn max_prefix(addr: &IpAddr) -> u8 {
         if addr.is_ipv4() {
             32
@@ -125,37 +145,45 @@ impl<'de> Deserialize<'de> for Cidr {
     }
 }
 
+/// Local, private, link-local, carrier-grade NAT, benchmarking, documentation,
+/// multicast and reserved ranges that must never be sent through the tunnel.
+const NEVER_DETOURED: &[Cidr] = &[
+    // IPv4
+    Cidr::v4([0, 0, 0, 0], 8),       // "this network" (includes 0.0.0.0)
+    Cidr::v4([10, 0, 0, 0], 8),      // RFC 1918 private
+    Cidr::v4([100, 64, 0, 0], 10),   // RFC 6598 CGNAT (hotspots, Tailscale)
+    Cidr::v4([127, 0, 0, 0], 8),     // loopback
+    Cidr::v4([169, 254, 0, 0], 16),  // link-local
+    Cidr::v4([172, 16, 0, 0], 12),   // RFC 1918 private
+    Cidr::v4([192, 0, 2, 0], 24),    // TEST-NET-1 documentation
+    Cidr::v4([192, 168, 0, 0], 16),  // RFC 1918 private
+    Cidr::v4([198, 18, 0, 0], 15),   // benchmarking
+    Cidr::v4([198, 51, 100, 0], 24), // TEST-NET-2 documentation
+    Cidr::v4([203, 0, 113, 0], 24),  // TEST-NET-3 documentation
+    Cidr::v4([224, 0, 0, 0], 4),     // multicast
+    Cidr::v4([240, 0, 0, 0], 4),     // reserved (includes 255.255.255.255 broadcast)
+    // IPv6
+    Cidr::v6([0, 0, 0, 0, 0, 0, 0, 0], 128),          // unspecified (::)
+    Cidr::v6([0, 0, 0, 0, 0, 0, 0, 1], 128),          // loopback (::1)
+    Cidr::v6([0, 0, 0, 0, 0, 0xFFFF, 0, 0], 96),      // IPv4-mapped (::ffff:0:0/96)
+    Cidr::v6([0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0], 32), // documentation
+    Cidr::v6([0xFC00, 0, 0, 0, 0, 0, 0, 0], 7),       // unique local
+    Cidr::v6([0xFE80, 0, 0, 0, 0, 0, 0, 0], 10),      // link local
+    Cidr::v6([0xFF00, 0, 0, 0, 0, 0, 0, 0], 8),       // multicast
+];
+
+/// True when `cidr` intersects any address class that must never be detoured.
+/// Unlike checking only `cidr.addr()`, this also rejects supernets whose base
+/// address is public while covering a private or reserved range.
+pub fn overlaps_never_detoured(cidr: &Cidr) -> bool {
+    NEVER_DETOURED.iter().any(|reserved| reserved.overlaps(cidr))
+}
+
 /// Address classes that must never be sent through the tunnel: local,
 /// private, link-local, multicast and documentation ranges. Routing any of
 /// them would break the LAN or the tunnel itself.
 pub fn is_never_detoured(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => {
-            a.is_unspecified()
-                || a.is_loopback()
-                || a.is_private()
-                || a.is_link_local()
-                || a.is_multicast()
-                || a.is_broadcast()
-                || a.is_documentation()
-                || a.octets()[0] == 0
-                // Carrier-grade NAT (100.64.0.0/10), used by hotspots and Tailscale.
-                || (a.octets()[0] == 100 && (a.octets()[1] & 0xC0) == 64)
-                // Benchmarking (198.18.0.0/15) and reserved (240.0.0.0/4).
-                || (a.octets()[0] == 198 && (a.octets()[1] & 0xFE) == 18)
-                || a.octets()[0] >= 240
-        }
-        IpAddr::V6(a) => {
-            let seg0 = a.segments()[0];
-            a.is_unspecified()
-                || a.is_loopback()
-                || a.is_multicast()
-                || (seg0 & 0xFE00) == 0xFC00 // unique local
-                || (seg0 & 0xFFC0) == 0xFE80 // link local
-                || (seg0 == 0x2001 && a.segments()[1] == 0x0DB8) // documentation
-                || a.to_ipv4_mapped().is_some()
-        }
-    }
+    overlaps_never_detoured(&Cidr::host(ip))
 }
 
 #[cfg(test)]
@@ -221,6 +249,32 @@ mod tests {
         }
         for ip in ["188.114.96.5", "104.21.0.1", "2a06:98c1:3120::5", "2606:4700::1"] {
             assert!(!is_never_detoured(ip.parse().unwrap()), "{ip} is public");
+        }
+    }
+
+    #[test]
+    fn reserved_table_is_canonical_and_catches_supernets() {
+        for reserved in NEVER_DETOURED {
+            assert_eq!(Cidr::new(reserved.addr(), reserved.prefix()).unwrap(), *reserved);
+        }
+        for net in [
+            "100.0.0.0/8",
+            "169.0.0.0/8",
+            "172.0.0.0/8",
+            "192.0.0.0/8",
+            "192.0.0.0/16",
+            "198.0.0.0/8",
+            "198.51.0.0/16",
+            "203.0.0.0/16",
+            "2001::/16",
+            "::fffe:0:0/95",
+        ] {
+            let cidr: Cidr = net.parse().unwrap();
+            assert!(!is_never_detoured(cidr.addr()), "{net} base address is public");
+            assert!(overlaps_never_detoured(&cidr), "{net} overlaps a reserved range");
+        }
+        for net in ["188.114.96.0/20", "104.16.0.0/13", "192.169.0.0/16", "2a06:98c1:3120::/44"] {
+            assert!(!overlaps_never_detoured(&net.parse().unwrap()), "{net} is public");
         }
     }
 

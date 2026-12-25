@@ -7,7 +7,7 @@
 //! switched off. Destinations that answer directly are never detoured, so
 //! connections that already work are never interrupted.
 
-use crate::net::{is_never_detoured, Cidr};
+use crate::net::{overlaps_never_detoured, Cidr};
 use std::collections::BTreeSet;
 
 /// What a direct connection attempt to a listed host found on this network.
@@ -50,7 +50,7 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     let mut out = Plan::default();
     let mut total = input.current.len();
     let mut seen: BTreeSet<Cidr> = BTreeSet::new();
-    let excluded = |c: &Cidr| is_never_detoured(c.addr()) || input.never.iter().any(|n| n.overlaps(c));
+    let excluded = |c: &Cidr| overlaps_never_detoured(c) || input.never.iter().any(|n| n.overlaps(c));
 
     let wanted = input
         .extra
@@ -149,6 +149,22 @@ mod tests {
         let p = plan(&input);
         assert_eq!(p.add, vec![c("188.114.96.0/20"), c("104.21.0.1")]);
         assert_eq!(p.over_limit, 1);
+    }
+
+    #[test]
+    fn never_detours_supernets_overlapping_reserved_ranges() {
+        let extra = [c("192.0.0.0/8"), c("172.0.0.0/8"), c("2001::/16")];
+        let input = PlanInput {
+            candidates: vec![
+                (c("192.0.0.0/16"), None),
+                (c("0:0:0:0:0:fffe::/95"), None),
+                (c("188.114.96.5"), Some(Probe::Blocked)),
+            ],
+            extra: &extra,
+            max_routes: 100,
+            ..Default::default()
+        };
+        assert_eq!(plan(&input).add, vec![c("188.114.96.5")]);
     }
 
     #[test]
