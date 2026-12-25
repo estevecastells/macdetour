@@ -119,6 +119,7 @@ impl Handle {
 }
 
 struct RefreshResult {
+    generation: u64,
     candidates: Result<(Candidates, usize), String>,
 }
 
@@ -142,10 +143,20 @@ pub struct Engine<P: Platform> {
     last_error: Option<String>,
     refresh_tx: mpsc::Sender<RefreshResult>,
     refresh_rx: mpsc::Receiver<RefreshResult>,
+    refresh_gen: u64,
+    refresh_task: Option<tokio::task::JoinHandle<()>>,
     /// Kernel routing events (interface index). Without them, every tick polls.
     net_events: Option<mpsc::Receiver<u16>>,
     net_check_due: Option<Instant>,
     last_net_check: Option<Instant>,
+}
+
+impl<P: Platform> Drop for Engine<P> {
+    fn drop(&mut self) {
+        if let Some(task) = self.refresh_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -167,6 +178,8 @@ impl<P: Platform> Engine<P> {
             last_error: None,
             refresh_tx,
             refresh_rx,
+            refresh_gen: 0,
+            refresh_task: None,
             net_events: None,
             net_check_due: None,
             last_net_check: None,
@@ -245,11 +258,15 @@ impl<P: Platform> Engine<P> {
         if self.active.is_some() {
             return Ok(());
         }
-        let tun = self.platform.start_tun(&self.cfg).map_err(|e| {
-            let msg = format!("cannot create the tunnel interface: {e}");
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
+        let tun = match self.platform.start_tun(&self.cfg) {
+            Ok(tun) => tun,
+            Err(e) => {
+                let msg = format!("cannot create the tunnel interface: {e}");
+                self.last_error = Some(msg.clone());
+                self.publish();
+                return Err(msg);
+            }
+        };
         log::info!("detour on via {}", tun.name());
         let mut active = Active {
             tunnel: self.platform.tunnel(&self.cfg),
@@ -280,6 +297,7 @@ impl<P: Platform> Engine<P> {
     }
 
     pub async fn disable(&mut self) {
+        self.cancel_refresh();
         if let Some(mut active) = self.active.take() {
             for dest in &active.routes {
                 if let Err(e) = self.platform.delete_route(dest, active.tun.name()) {
@@ -292,6 +310,18 @@ impl<P: Platform> Engine<P> {
         }
         self.persist(false);
         self.publish();
+    }
+
+    /// Abort any in-flight refresh and invalidate any result already queued in
+    /// `refresh_rx` so stale probes cannot corrupt a newer network or session.
+    fn cancel_refresh(&mut self) {
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        if let Some(task) = self.refresh_task.take() {
+            task.abort();
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.refreshing = false;
+        }
     }
 
     /// Add routes for `dests` that are not routed yet.
@@ -323,12 +353,13 @@ impl<P: Platform> Engine<P> {
             return;
         }
         active.refreshing = true;
+        let generation = self.refresh_gen;
         let platform = self.platform.clone();
         let cfg = self.cfg.clone();
         let network = self.network.clone();
         let socks = active.tunnel_up.then_some(cfg.socks_port);
         let tx = self.refresh_tx.clone();
-        tokio::spawn(async move {
+        self.refresh_task = Some(tokio::spawn(async move {
             let candidates = async {
                 let text = platform.fetch_list(cfg.list_url.clone(), socks).await?;
                 let list = blocklist::parse(&text)?;
@@ -345,12 +376,16 @@ impl<P: Platform> Engine<P> {
                 }
             }
             .await;
-            let _ = tx.send(RefreshResult { candidates }).await;
-        });
+            let _ = tx.send(RefreshResult { generation, candidates }).await;
+        }));
         self.publish();
     }
 
     fn apply_refresh(&mut self, result: RefreshResult) {
+        if result.generation != self.refresh_gen {
+            return;
+        }
+        self.refresh_task = None;
         let Some(mut active) = self.active.take() else { return };
         active.refreshing = false;
         match result.candidates {
@@ -414,6 +449,7 @@ impl<P: Platform> Engine<P> {
         if tun_dead {
             log::warn!("tunnel interface stopped; recreating it");
             let routes = self.routes();
+            self.cancel_refresh();
             if let Some(mut old) = self.active.take() {
                 old.tunnel.stop().await;
             }
@@ -424,11 +460,17 @@ impl<P: Platform> Engine<P> {
                 }
             }
         }
-        let Some(active) = self.active.as_mut() else { return };
-        if changed {
-            active.tunnel.restart_now().await;
-            active.next_refresh = Instant::now();
+        if self.active.is_none() {
+            return;
         }
+        if changed {
+            self.cancel_refresh();
+            if let Some(active) = self.active.as_mut() {
+                active.tunnel.restart_now().await;
+                active.next_refresh = Instant::now();
+            }
+        }
+        let Some(active) = self.active.as_mut() else { return };
         active.tunnel_up = active.tunnel.poll().await;
         if Instant::now() >= active.next_refresh {
             self.start_refresh();
