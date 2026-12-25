@@ -16,6 +16,16 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A session that lasted this long resets the backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 
+fn ssh_host_arg(host: &str) -> &str {
+    // OpenSSH rejects bracketed IPv6 literals like `[2001:db8::1]` as bare host
+    // arguments, while `Config::ssh_host_ip` accepts them. Strip matching
+    // brackets when they enclose an IPv6 address.
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(host)
+}
+
 pub fn ssh_args(cfg: &Config) -> Vec<String> {
     let opt = |kv: &str| ["-o".to_string(), kv.to_string()];
     let mut args = vec![
@@ -51,7 +61,8 @@ pub fn ssh_args(cfg: &Config) -> Vec<String> {
     ] {
         args.extend(opt(kv));
     }
-    args.push(cfg.ssh_host.clone());
+    args.push("--".into());
+    args.push(ssh_host_arg(&cfg.ssh_host).to_string());
     args
 }
 
@@ -234,6 +245,22 @@ mod tests {
             assert!(joined.contains(needle), "missing {needle}");
         }
         assert_eq!(args.last().unwrap(), "93.184.216.34", "host comes last, after every option");
+        assert_eq!(args[args.len() - 2], "--", "host must be separated from options with --");
+    }
+
+    #[test]
+    fn separates_leading_dash_host_and_unbrackets_ipv6() {
+        let v6 = Config { ssh_host: "[2001:db8::1]".into(), ssh_user: "tunnel".into(), ..Config::default() };
+        let args = ssh_args(&v6);
+        assert_eq!(&args[args.len() - 2..], ["--", "2001:db8::1"]);
+
+        let bare_v6 = Config { ssh_host: "2001:db8::1".into(), ssh_user: "tunnel".into(), ..Config::default() };
+        let args = ssh_args(&bare_v6);
+        assert_eq!(&args[args.len() - 2..], ["--", "2001:db8::1"]);
+
+        let dash = Config { ssh_host: "-oProxyCommand=id".into(), ssh_user: "tunnel".into(), ..Config::default() };
+        let args = ssh_args(&dash);
+        assert_eq!(&args[args.len() - 2..], ["--", "-oProxyCommand=id"]);
     }
 
     #[test]

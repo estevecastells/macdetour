@@ -149,10 +149,10 @@ public final class AppModel {
         }
         installing = true
         let script = resources.appendingPathComponent("install.sh").path
-        let command = "/bin/bash \(shellQuote(script)) --upgrade --bin-dir \(shellQuote(resources.path))"
+        let command = AdminScript.upgradeCommand(scriptPath: script, binDir: resources.path)
+        let source = AdminScript.doShellScript(command, administratorPrivileges: true)
         Task.detached {
             var error: NSDictionary?
-            let source = "do shell script \"\(command.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
             NSAppleScript(source: source)?.executeAndReturnError(&error)
             let message = error?[NSAppleScript.errorMessage] as? String
             await MainActor.run {
@@ -196,8 +196,4 @@ public final class AppModel {
         let state = SMAppService.mainApp.status
         openAtLogin = state == .enabled || state == .requiresApproval
     }
-}
-
-private func shellQuote(_ s: String) -> String {
-    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
