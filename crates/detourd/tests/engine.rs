@@ -5,7 +5,7 @@ use detour_core::protocol::Phase;
 use detour_core::{Cidr, Config};
 use detourd::engine::{Engine, Network, Platform, TunGuard, TunnelCtl};
 use detourd::system::DefaultRoute;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,11 +17,14 @@ struct World {
     deleted: Vec<Cidr>,
     tuns_created: usize,
     tun_alive: Option<Arc<AtomicBool>>,
+    fail_start_tun: bool,
     tunnel_up: bool,
     tunnel_restarts: usize,
     tunnel_stopped: usize,
     list: Result<String, String>,
     probes: HashMap<Cidr, Probe>,
+    probe_gates: VecDeque<tokio::sync::oneshot::Receiver<()>>,
+    probe_started: Option<tokio::sync::mpsc::UnboundedSender<Option<String>>>,
     direct_network: bool,
     network: Network,
     fail_route: Option<Cidr>,
@@ -45,10 +48,13 @@ impl Fake {
             deleted: Vec::new(),
             tuns_created: 0,
             tun_alive: None,
+            fail_start_tun: false,
             tunnel_up: false,
             tunnel_restarts: 0,
             tunnel_stopped: 0,
             probes: HashMap::new(),
+            probe_gates: VecDeque::new(),
+            probe_started: None,
             fail_route: None,
             fetched_via_socks: Vec::new(),
             network_reads: 0,
@@ -119,8 +125,11 @@ impl Platform for Fake {
     type Tunnel = FakeTunnel;
 
     fn start_tun(&self, _cfg: &Config) -> Result<FakeTun, String> {
-        let alive = Arc::new(AtomicBool::new(true));
         let mut w = self.w();
+        if w.fail_start_tun {
+            return Err("utun unavailable".into());
+        }
+        let alive = Arc::new(AtomicBool::new(true));
         w.tuns_created += 1;
         w.tun_alive = Some(alive.clone());
         Ok(FakeTun(alive))
@@ -157,16 +166,25 @@ impl Platform for Fake {
     fn probe(
         &self,
         entries: Vec<Cidr>,
-        _network: Network,
+        network: Network,
         control: Option<SocketAddr>,
         _timeout: Duration,
     ) -> impl Future<Output = Option<Vec<(Cidr, Option<Probe>)>>> + Send {
-        let w = self.w();
+        let mut w = self.w();
         assert_eq!(control, Some("93.184.216.34:22".parse().unwrap()), "control probe targets the tunnel server");
+        let gate = w.probe_gates.pop_front();
+        if let Some(tx) = &w.probe_started {
+            let _ = tx.send(network.ipv4.interface.clone());
+        }
         let out = w
             .direct_network
             .then(|| entries.into_iter().map(|c| (c, Some(*w.probes.get(&c).unwrap_or(&Probe::Reachable)))).collect());
-        async move { out }
+        async move {
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            out
+        }
     }
     fn now_unix(&self) -> u64 {
         1_760_112_000
@@ -413,6 +431,104 @@ async fn enable_filters_extra_routes_against_server_never_reserved_and_limit() {
     handle.set_enabled(true).await.unwrap();
     assert_eq!(fake.routes(), vec!["188.114.96.0/20"]);
 
+    drop(handle);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_mid_refresh_reprobes_new_network_and_ignores_stale_result() {
+    let fake = Fake::new();
+    fake.w().list = Ok("188.114.96.5\n104.18.0.1\n".into());
+    fake.set_probe("188.114.96.5", Probe::Blocked);
+    fake.set_probe("104.18.0.1", Probe::Reachable);
+
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    fake.w().probe_gates.push_back(gate_rx);
+    fake.w().probe_started = Some(started_tx);
+
+    let (engine, handle, rx) = Engine::new(config(), fake.clone(), None).handle_pair();
+    let task = tokio::spawn(engine.run(rx, std::future::pending()));
+
+    handle.set_enabled(true).await.unwrap();
+    assert_eq!(started_rx.recv().await, Some(Some("en0".into())));
+
+    // Switch networks while the en0 probe is still in flight.
+    fake.w().network.ipv4 = DefaultRoute { interface: Some("en1".into()), gateway: Some("10.0.0.1".into()) };
+    fake.set_probe("188.114.96.5", Probe::Reachable);
+    fake.set_probe("104.18.0.1", Probe::Blocked);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Release the old probe in case it was not aborted.
+    let _ = gate_tx.send(());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert_eq!(started_rx.try_recv().ok(), Some(Some("en1".into())), "must immediately re-probe on the new network");
+    assert_eq!(fake.routes(), vec!["104.18.0.1"], "stale en0 probe results must not be installed on en1");
+    drop(handle);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn disable_and_reenable_mid_refresh_ignores_stale_result() {
+    let fake = Fake::new();
+    fake.w().list = Ok("188.114.96.5\n".into());
+    fake.set_probe("188.114.96.5", Probe::Blocked);
+
+    let (gate1_tx, gate1_rx) = tokio::sync::oneshot::channel();
+    let (gate2_tx, gate2_rx) = tokio::sync::oneshot::channel();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    fake.w().probe_gates.push_back(gate1_rx);
+    fake.w().probe_gates.push_back(gate2_rx);
+    fake.w().probe_started = Some(started_tx);
+
+    let (engine, handle, rx) = Engine::new(config(), fake.clone(), None).handle_pair();
+    let task = tokio::spawn(engine.run(rx, std::future::pending()));
+
+    handle.set_enabled(true).await.unwrap();
+    assert_eq!(started_rx.recv().await, Some(Some("en0".into())));
+
+    // Toggle off and back on while session #1's refresh is still in flight.
+    handle.set_enabled(false).await.unwrap();
+    fake.w().list = Ok("104.18.0.1\n".into());
+    fake.set_probe("104.18.0.1", Probe::Blocked);
+    handle.set_enabled(true).await.unwrap();
+    assert_eq!(started_rx.recv().await, Some(Some("en0".into())));
+
+    // Completing session #1's refresh must not install stale routes or clear session #2's refreshing flag.
+    let _ = gate1_tx.send(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.routes().is_empty(), "stale session #1 routes must not leak into session #2");
+    assert!(handle.status().list.refreshing, "session #2 refresh is still running");
+
+    // Completing session #2's refresh installs only session #2's routes.
+    let _ = gate2_tx.send(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.routes(), vec!["104.18.0.1"]);
+    assert!(!handle.status().list.refreshing);
+    drop(handle);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_interface_recreate_failure_publishes_off_and_error() {
+    let fake = Fake::new();
+    let (engine, handle, rx) = Engine::new(config(), fake.clone(), None).handle_pair();
+    let task = tokio::spawn(engine.run(rx, std::future::pending()));
+
+    handle.set_enabled(true).await.unwrap();
+    fake.w().tunnel_up = true;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(handle.status().phase, Phase::Active);
+
+    fake.w().fail_start_tun = true;
+    fake.w().tun_alive.clone().unwrap().store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let status = handle.status();
+    assert!(!status.enabled, "failed interface recreation must publish disabled status");
+    assert_eq!(status.phase, Phase::Off);
+    assert!(status.last_error.as_deref().is_some_and(|e| e.contains("cannot create the tunnel interface")));
     drop(handle);
     task.await.unwrap();
 }
